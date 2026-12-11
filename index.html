@@ -294,7 +294,7 @@
       <button id="btn-timer-plus" class="chip">+15s</button>
       <button id="btn-timer-reset" class="chip">Reset</button>
     </div>
-    <button id="btn-timer-bg" class="link" style="margin-top:10px">Sonar con el celular bloqueado: sí</button>
+    <div style="display:flex; gap:18px; margin-top:10px"><button id="btn-timer-bg" class="link">Temporizador del iPhone: sí</button><button id="btn-timer-help" class="link">Cómo configurarlo</button></div>
   </div>
 
   <nav class="bottom" id="mobile-nav">
@@ -1795,7 +1795,31 @@
      ========================================================================= */
   let alarmAudio = null;
   let alarmUrl = null;
-  timerState.bgAlarm = (function () { try { return localStorage.getItem('mauro_bg_alarm') !== 'off'; } catch (e) { return true; } })();
+  timerState.bgAlarm = false;
+  timerState.native = (function () { try { return localStorage.getItem('mauro_native_timer') !== 'off'; } catch (e) { return true; } })();
+  try { if (navigator.audioSession) navigator.audioSession.type = 'ambient'; } catch (e) {}
+
+  /* Temporizador del iPhone: abre el atajo "Descanso" de la app Atajos con los segundos */
+  const SHORTCUT_NAME = 'Descanso';
+  function launchNativeTimer(seconds) {
+    if (!timerState.native || seconds <= 0) return;
+    try { localStorage.setItem('mauro_native_last', String(Date.now())); } catch (e) {}
+    location.href = 'shortcuts://run-shortcut?name=' + encodeURIComponent(SHORTCUT_NAME) + '&input=text&text=' + Math.round(seconds);
+  }
+  function openShortcutHelp() {
+    openModal(`
+      ${sheetHead('Temporizador del iPhone', 'Se configura una sola vez')}
+      <ol class="small" style="padding-left:18px; display:grid; gap:10px">
+        <li>Abrí la app <b>Atajos</b> y tocá <b>+</b> para crear uno nuevo.</li>
+        <li>Agregá la acción <b>Iniciar temporizador</b>.</li>
+        <li>En el número tocá y elegí <b>Entrada del atajo</b>; en la unidad elegí <b>segundos</b>.</li>
+        <li>Arriba, poné de nombre exactamente <b>${SHORTCUT_NAME}</b> y guardá.</li>
+        <li>Volvé acá y tocá un descanso (90s, 2m…). La primera vez el iPhone pregunta si permitís abrir Atajos: aceptá.</li>
+      </ol>
+      <p class="small muted" style="margin-top:14px">Suena como el temporizador normal, con el celular bloqueado y sin cortar tu música. Para volver a la app tocá «◀ Mauro» arriba a la izquierda.</p>
+    `);
+    document.getElementById('modal-close-x').addEventListener('click', closeModal);
+  }
 
   function buildAlarmWav(seconds) {
     const sr = 8000, tail = 2.6;
@@ -1828,6 +1852,7 @@
   // Se llama siempre desde un toque (el celular solo deja reproducir así)
   function startAlarmAudio(seconds) {
     stopAlarmAudio();
+    return; // desactivado: el sonido lo da el temporizador del iPhone (no corta la música)
     if (timerState.muted || !timerState.bgAlarm || seconds <= 0) return;
     try {
       if (!alarmAudio) { alarmAudio = new Audio(); alarmAudio.setAttribute('playsinline', ''); }
@@ -1856,7 +1881,7 @@
     timerState.secondsLeft = 0;
     persistTimer();
     updateTimerUI();
-    if (!alarmIsPlaying()) playBeep();
+    if (!timerState.native && !alarmIsPlaying()) playBeep();
     setTimeout(() => { if (!timerState.running) stopAlarmAudio(); }, 3500);
     try { if (navigator.vibrate) navigator.vibrate([300, 150, 300]); } catch (e) {}
     showToast(late ? 'El descanso terminó mientras no estabas' : 'Descanso terminado');
@@ -1881,6 +1906,7 @@
       timerState.running = true;
       timerState.intervalId = setInterval(timerTick, 500);
       startAlarmAudio(timerState.secondsLeft);
+      launchNativeTimer(timerState.secondsLeft);
     }
     persistTimer();
     updateTimerUI();
@@ -3014,15 +3040,14 @@
     });
     document.querySelectorAll('.timer-preset').forEach(btn => btn.addEventListener('click', () => setTimerPreset(Number(btn.dataset.preset), true)));
     const bgBtn = document.getElementById('btn-timer-bg');
-    const paintBg = () => { bgBtn.textContent = `Sonar con el celular bloqueado: ${timerState.bgAlarm ? 'sí' : 'no'}`; };
+    const paintBg = () => { bgBtn.textContent = `Temporizador del iPhone: ${timerState.native ? 'sí' : 'no'}`; };
     paintBg();
     bgBtn.addEventListener('click', () => {
-      timerState.bgAlarm = !timerState.bgAlarm;
-      try { localStorage.setItem('mauro_bg_alarm', timerState.bgAlarm ? 'on' : 'off'); } catch (e) {}
+      timerState.native = !timerState.native;
+      try { localStorage.setItem('mauro_native_timer', timerState.native ? 'on' : 'off'); } catch (e) {}
       paintBg();
-      if (!timerState.bgAlarm) stopAlarmAudio();
-      else if (timerState.running && timerState.endAt) startAlarmAudio(Math.ceil((timerState.endAt - Date.now()) / 1000));
     });
+    document.getElementById('btn-timer-help').addEventListener('click', openShortcutHelp);
     document.getElementById('modal-overlay').addEventListener('click', (e) => { if (e.target.id === 'modal-overlay') closeModal(); });
 
     window.addEventListener('online', () => {
