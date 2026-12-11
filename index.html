@@ -294,6 +294,7 @@
       <button id="btn-timer-plus" class="chip">+15s</button>
       <button id="btn-timer-reset" class="chip">Reset</button>
     </div>
+    <button id="btn-timer-bg" class="link" style="margin-top:10px">Sonar con el celular bloqueado: sí</button>
   </div>
 
   <nav class="bottom" id="mobile-nav">
@@ -1235,7 +1236,7 @@
       currentDayId: 'd1',
       // exerciseSwaps: { "b1_w1_b1d1_a": "Press máquina convergente" }
       exerciseSwaps: {},
-      // workoutLogs: { "exerciseNameKey": [ { block, week, date, weight, reps, setsDone, rpe, mode: 'up'|'same' } ] }
+      // workoutLogs: { "exerciseNameKey": [ { block, week, date, weight, reps, setsDone, rir, mode: 'up'|'same' } ] }
       workoutLogs: {},
       // completedDays: { "b1_w1_d1": "2026-12-10" }
       completedDays: {},
@@ -1563,7 +1564,7 @@
       return {
         tag: 'SEMANA PICO',
         color: 'bg-crimson/20 text-crimson border-crimson/50',
-        desc: 'Máxima exigencia del bloque (RPE 9–9.5). Aplicá drop sets donde esté indicado.'
+        desc: 'Máxima exigencia del bloque (RIR 0–1). Aplicá drop sets donde esté indicado.'
       };
     }
     if (week === 7) {
@@ -1625,7 +1626,7 @@
         badgeClass: 'bg-emeraldgym/20 text-emeraldgym',
         text: deloadKg
           ? `Sugerencia descarga: usá ~${deloadKg} kg (60%) con ${ex.sets} series o mantené peso bajando a ${halfSets} series.`
-          : `Sugerencia descarga: bajá cargas al 60% o hacé solo ${halfSets} series limpias (RPE 6).`
+          : `Sugerencia descarga: bajá cargas al 60% o hacé solo ${halfSets} series limpias (RIR 4).`
       };
     }
     if (week === 8) {
@@ -1642,7 +1643,7 @@
       return {
         badge: 'BASE INICIAL',
         badgeClass: 'bg-slate-700/60 text-slate-300',
-        text: `Registrá tu peso base para ${ex.sets}x${ex.repMin}${ex.repMax > ex.repMin ? '-' + ex.repMax : ''} (RPE 7–8).`
+        text: `Registrá tu peso base para ${ex.sets}x${ex.repMin}${ex.repMax > ex.repMin ? '-' + ex.repMax : ''} (RIR 2–3).`
       };
     }
 
@@ -1786,6 +1787,61 @@
   }
 
 
+
+  /* =========================================================================
+     ALARMA QUE SUENA CON EL CELULAR BLOQUEADO
+     Al iniciar el descanso se reproduce una pista: silencio + pitidos al final.
+     El sistema deja seguir el audio con la pantalla apagada, así suena a tiempo.
+     ========================================================================= */
+  let alarmAudio = null;
+  let alarmUrl = null;
+  timerState.bgAlarm = (function () { try { return localStorage.getItem('mauro_bg_alarm') !== 'off'; } catch (e) { return true; } })();
+
+  function buildAlarmWav(seconds) {
+    const sr = 8000, tail = 2.6;
+    const n = Math.floor((Math.max(0, seconds) + tail) * sr);
+    const buf = new ArrayBuffer(44 + n);
+    const v = new DataView(buf);
+    const str = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+    str(0, 'RIFF'); v.setUint32(4, 36 + n, true); str(8, 'WAVE'); str(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, sr, true); v.setUint32(28, sr, true); v.setUint16(32, 1, true); v.setUint16(34, 8, true);
+    str(36, 'data'); v.setUint32(40, n, true);
+    const data = new Uint8Array(buf, 44);
+    data.fill(128);
+    const start = Math.floor(seconds * sr);
+    [0, 0.25, 0.5, 1.2, 1.45, 1.7].forEach(t0 => {
+      const a = start + Math.floor(t0 * sr), len = Math.floor(0.17 * sr);
+      for (let i = 0; i < len && a + i < n; i++) {
+        const env = Math.min(1, i / 80, (len - i) / 80);
+        data[a + i] = 128 + Math.round(110 * env * Math.sin(2 * Math.PI * 880 * i / sr));
+      }
+    });
+    return buf;
+  }
+
+  function stopAlarmAudio() {
+    if (alarmAudio) { try { alarmAudio.pause(); } catch (e) {} }
+    if (alarmUrl) { URL.revokeObjectURL(alarmUrl); alarmUrl = null; }
+  }
+
+  // Se llama siempre desde un toque (el celular solo deja reproducir así)
+  function startAlarmAudio(seconds) {
+    stopAlarmAudio();
+    if (timerState.muted || !timerState.bgAlarm || seconds <= 0) return;
+    try {
+      if (!alarmAudio) { alarmAudio = new Audio(); alarmAudio.setAttribute('playsinline', ''); }
+      alarmUrl = URL.createObjectURL(new Blob([buildAlarmWav(seconds)], { type: 'audio/wav' }));
+      alarmAudio.src = alarmUrl;
+      alarmAudio.play().catch(() => {});
+      if ('mediaSession' in navigator && window.MediaMetadata) {
+        navigator.mediaSession.metadata = new MediaMetadata({ title: 'Descanso', artist: 'Mauro — Entreno' });
+      }
+    } catch (e) {}
+  }
+
+  function alarmIsPlaying() { return Boolean(alarmAudio && alarmUrl && !alarmAudio.paused); }
+
   /* =========================================================================
      TEMPORIZADOR CON HORA REAL (sigue aunque bloquees el celular)
      ========================================================================= */
@@ -1800,7 +1856,8 @@
     timerState.secondsLeft = 0;
     persistTimer();
     updateTimerUI();
-    playBeep();
+    if (!alarmIsPlaying()) playBeep();
+    setTimeout(() => { if (!timerState.running) stopAlarmAudio(); }, 3500);
     try { if (navigator.vibrate) navigator.vibrate([300, 150, 300]); } catch (e) {}
     showToast(late ? 'El descanso terminó mientras no estabas' : 'Descanso terminado');
   }
@@ -1817,11 +1874,13 @@
       timerTick();
       timerState.running = false;
       timerState.endAt = null;
+      stopAlarmAudio();
     } else {
       if (timerState.secondsLeft <= 0) timerState.secondsLeft = timerState.initialSeconds;
       timerState.endAt = Date.now() + timerState.secondsLeft * 1000;
       timerState.running = true;
       timerState.intervalId = setInterval(timerTick, 500);
+      startAlarmAudio(timerState.secondsLeft);
     }
     persistTimer();
     updateTimerUI();
@@ -1830,6 +1889,7 @@
     clearInterval(timerState.intervalId);
     timerState.running = false;
     timerState.endAt = null;
+    stopAlarmAudio();
     timerState.initialSeconds = sec;
     timerState.secondsLeft = sec;
     document.getElementById('rest-timer-drawer').classList.remove('hidden');
@@ -1863,6 +1923,54 @@
   window.addEventListener('pageshow', timerTick);
   window.addEventListener('focus', timerTick);
 
+
+  /* =========================================================================
+     PLAN AUTOMÁTICO: bloque y semana avanzan solos cada viernes
+     ========================================================================= */
+  const DAY_MS = 86400000;
+  const WEEKDAY_TO_DAY = { 5: 'd1', 6: 'd2', 0: 'd3', 1: 'd4' };
+  function ymdOf(d) { return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
+  function parseYmd(str) { const [y, m, d] = String(str).split('-').map(Number); return new Date(y, m - 1, d); }
+  function fridayOfThisWeek() {
+    const n = new Date();
+    const d = new Date(n.getFullYear(), n.getMonth(), n.getDate());
+    d.setDate(d.getDate() - ((d.getDay() - 5 + 7) % 7));
+    return d;
+  }
+  function setPlanPosition(block, week) {
+    const idx = (block - 1) * 8 + (week - 1);
+    const f = fridayOfThisWeek();
+    f.setDate(f.getDate() - idx * 7);
+    state.planStart = ymdOf(f);
+  }
+  // Devuelve true si cambió algo visible
+  function syncPlanFromCalendar() {
+    let changed = false;
+    if (!state.planStart) setPlanPosition(state.currentBlock || 1, state.currentWeek || 1);
+    const days = Math.round((fridayOfThisWeek() - parseYmd(state.planStart)) / DAY_MS);
+    const idx = ((Math.max(0, Math.floor(days / 7)) % 48) + 48) % 48;
+    const nb = Math.floor(idx / 8) + 1, nw = (idx % 8) + 1;
+    if (nb !== state.currentBlock || nw !== state.currentWeek) {
+      const hadWeek = Boolean(state.currentWeek);
+      state.currentBlock = nb; state.currentWeek = nw;
+      changed = true;
+      if (hadWeek) setTimeout(() => showToast(`Nueva semana: Bloque ${nb} · Semana ${nw}`), 400);
+    }
+    const today = getTodayStr();
+    const dayId = WEEKDAY_TO_DAY[new Date().getDay()];
+    if (dayId && state.lastAutoDay !== today) {
+      state.currentDayId = dayId;
+      state.lastAutoDay = today;
+      openExId = null;
+      changed = true;
+    }
+    if (changed) saveState();
+    return changed;
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && syncPlanFromCalendar() && state.activeTab === 'entrenamiento') renderEntrenamiento();
+  });
+
   /* =========================================================================
      6. ENTRENAMIENTO
      ========================================================================= */
@@ -1890,7 +1998,7 @@
       const curWeight = curLog && curLog.weight !== '' && curLog.weight !== null ? curLog.weight : '';
       const curReps = curLog && curLog.reps !== '' && curLog.reps !== null ? curLog.reps : '';
       const curSets = curLog && curLog.setsDone ? curLog.setsDone : ex.sets;
-      const curRpe = curLog && curLog.rpe ? curLog.rpe : '';
+      const curRir = curLog && curLog.rir !== undefined && curLog.rir !== null && curLog.rir !== '' ? curLog.rir : '';
       const curMode = curLog ? curLog.mode : 'up';
       const isSaved = Boolean(curLog && (curLog.weight !== '' || curLog.reps !== ''));
       const metaParts = [repLabel(ex)];
@@ -1913,10 +2021,10 @@
                 <input type="number" inputmode="numeric" step="1" min="0" class="ex-input input" ${attrs} data-field="reps" value="${curReps}" placeholder="${ex.repMin}" /></label>
               <label class="field"><span>Series</span>
                 <input type="number" inputmode="numeric" step="1" min="1" max="12" class="ex-input input" ${attrs} data-field="setsDone" value="${curSets}" /></label>
-              <label class="field"><span>RPE</span>
-                <select class="ex-input input" ${attrs} data-field="rpe">
+              <label class="field"><span>RIR</span>
+                <select class="ex-input input" ${attrs} data-field="rir">
                   <option value="">–</option>
-                  ${[6,6.5,7,7.5,8,8.5,9,9.5,10].map(v => `<option value="${v}" ${String(curRpe) === String(v) ? 'selected' : ''}>${v}</option>`).join('')}
+                  ${[0,1,2,3,4,5].map(v => `<option value="${v}" ${String(curRir) === String(v) ? 'selected' : ''}>${v === 5 ? '5+' : v}</option>`).join('')}
                 </select></label>
             </div>
             <div class="seg">
@@ -2003,16 +2111,19 @@
           <div class="chips" style="display:grid; grid-template-columns:repeat(8,1fr); gap:6px">${[1,2,3,4,5,6,7,8].map(w => `<button style="padding:0" class="btn-select-week chip ${w === week ? 'on' : ''}" data-select-week="${w}">${w}</button>`).join('')}</div>
           <p class="small muted" style="margin-top:10px">${phaseShort(week)}: ${phase.desc}</p>
         </div>
+        <p class="small muted">Avanza sola cada viernes y abre el día que toca. Si en realidad estás en otra semana, elegila acá y sigue desde ahí.</p>
       </div>
     `);
     document.getElementById('modal-close-x').addEventListener('click', closeModal);
     document.querySelectorAll('.btn-select-block').forEach(btn => btn.addEventListener('click', () => {
-      state.currentBlock = Number(btn.dataset.selectBlock);
+      setPlanPosition(Number(btn.dataset.selectBlock), state.currentWeek);
+      syncPlanFromCalendar();
       openExId = null;
       saveState(); renderEntrenamiento(); openPlanSheet();
     }));
     document.querySelectorAll('.btn-select-week').forEach(btn => btn.addEventListener('click', () => {
-      state.currentWeek = Number(btn.dataset.selectWeek);
+      setPlanPosition(state.currentBlock, Number(btn.dataset.selectWeek));
+      syncPlanFromCalendar();
       openExId = null;
       saveState(); renderEntrenamiento(); closeModal();
     }));
@@ -2045,8 +2156,8 @@
     const advBtn = document.getElementById('btn-advance-block');
     if (advBtn) {
       advBtn.addEventListener('click', () => {
-        state.currentBlock = block.id < 6 ? block.id + 1 : 1;
-        state.currentWeek = 1;
+        setPlanPosition(block.id < 6 ? block.id + 1 : 1, 1);
+        syncPlanFromCalendar();
         state.currentDayId = 'd1';
         openExId = null;
         saveState();
@@ -2065,7 +2176,7 @@
       let entry = state.workoutLogs[key].find(l => l.block === block.id && l.week === week);
       if (!entry) {
         const prev = getPreviousLog(exName, block.id, week);
-        entry = { block: block.id, week, date: getTodayStr(), weight: '', reps: '', setsDone: '', rpe: '', mode: 'up', prevWeight: prev ? prev.weight : null };
+        entry = { block: block.id, week, date: getTodayStr(), weight: '', reps: '', setsDone: '', rir: '', mode: 'up', prevWeight: prev ? prev.weight : null };
         state.workoutLogs[key].push(entry);
       }
       Object.assign(entry, patch, { date: getTodayStr() });
@@ -2147,7 +2258,7 @@
             ? '<p class="small muted">Todavía no hay registros.</p>'
             : `<ul class="hist">${logs.map(l => `<li>
                 <span><span class="muted">B${l.block} · S${l.week}</span></span>
-                <span>${l.weight || 0} kg × ${l.reps || '–'} <span class="muted">· ${l.setsDone || '–'} s · RPE ${l.rpe || '–'}</span></span>
+                <span>${l.weight || 0} kg × ${l.reps || '–'} <span class="muted">· ${l.setsDone || '–'} s · RIR ${l.rir === undefined || l.rir === null || l.rir === '' ? '–' : (l.rir >= 5 ? '5+' : l.rir)}</span></span>
               </li>`).join('')}</ul>`}
         `);
         document.getElementById('modal-close-x').addEventListener('click', closeModal);
@@ -2885,11 +2996,12 @@
       document.getElementById('rest-timer-drawer').classList.add('hidden');
     });
     document.getElementById('btn-timer-start').addEventListener('click', startStopTimer);
-    document.getElementById('btn-timer-plus').addEventListener('click', () => { timerState.secondsLeft += 15; if (timerState.running && timerState.endAt) timerState.endAt += 15000; persistTimer(); updateTimerUI(); });
+    document.getElementById('btn-timer-plus').addEventListener('click', () => { timerState.secondsLeft += 15; if (timerState.running && timerState.endAt) { timerState.endAt += 15000; startAlarmAudio(Math.ceil((timerState.endAt - Date.now()) / 1000)); } persistTimer(); updateTimerUI(); });
     document.getElementById('btn-timer-reset').addEventListener('click', () => {
       clearInterval(timerState.intervalId);
       timerState.running = false;
       timerState.endAt = null;
+      stopAlarmAudio();
       timerState.secondsLeft = timerState.initialSeconds;
       persistTimer();
       updateTimerUI();
@@ -2897,8 +3009,20 @@
     document.getElementById('btn-timer-mute').addEventListener('click', (e) => {
       timerState.muted = !timerState.muted;
       e.currentTarget.textContent = timerState.muted ? 'Sin sonido' : 'Sonido';
+      if (timerState.muted) stopAlarmAudio();
+      else if (timerState.running && timerState.endAt) startAlarmAudio(Math.ceil((timerState.endAt - Date.now()) / 1000));
     });
     document.querySelectorAll('.timer-preset').forEach(btn => btn.addEventListener('click', () => setTimerPreset(Number(btn.dataset.preset), true)));
+    const bgBtn = document.getElementById('btn-timer-bg');
+    const paintBg = () => { bgBtn.textContent = `Sonar con el celular bloqueado: ${timerState.bgAlarm ? 'sí' : 'no'}`; };
+    paintBg();
+    bgBtn.addEventListener('click', () => {
+      timerState.bgAlarm = !timerState.bgAlarm;
+      try { localStorage.setItem('mauro_bg_alarm', timerState.bgAlarm ? 'on' : 'off'); } catch (e) {}
+      paintBg();
+      if (!timerState.bgAlarm) stopAlarmAudio();
+      else if (timerState.running && timerState.endAt) startAlarmAudio(Math.ceil((timerState.endAt - Date.now()) / 1000));
+    });
     document.getElementById('modal-overlay').addEventListener('click', (e) => { if (e.target.id === 'modal-overlay') closeModal(); });
 
     window.addEventListener('online', () => {
@@ -2916,6 +3040,7 @@
     await loadStateFromStorage();
     bindGlobalEvents();
     restoreTimer();
+    syncPlanFromCalendar();
     updateTimerUI();
     updateSyncUI('offline', navigator.onLine ? 'Local (Sin nube)' : 'Modo Offline');
     if (state.settings && state.settings.firebaseConfigStr) initFirebaseFromConfig(state.settings.firebaseConfigStr);
