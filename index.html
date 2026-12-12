@@ -141,6 +141,7 @@
     .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
     .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
     .circ { list-style: none; display: grid; gap: 14px; }
+    .seg.var button { height: auto; min-height: 38px; padding: 8px 10px; line-height: 1.25; font-size: 12.5px; }
     .circ-name { display: block; font-size: 14px; font-weight: 500; margin-bottom: 8px; }
     .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
 
@@ -1591,7 +1592,82 @@
     return String(name || '').toLowerCase().trim().replace(/\s+/g, '_');
   }
 
-  function getActiveExerciseName(blockId, week, ex) {
+  /* =========================================================================
+     EJERCICIOS CON DOS OPCIONES ("A o B"): se elige cuál se hace
+     ========================================================================= */
+  const VARIANT_OVERRIDES = {
+    'Pantorrillas sentado en máquina o unilateral en déficit': ['Pantorrillas sentado en máquina', 'Pantorrillas unilateral en déficit'],
+    'Pantorrillas sentado o unilateral en déficit': ['Pantorrillas sentado', 'Pantorrillas unilateral en déficit'],
+    'Peso muerto convencional o rumano con barra pesada': ['Peso muerto convencional', 'Peso muerto rumano con barra pesada'],
+    'Remo con barra Pendlay o inclinado': ['Remo con barra Pendlay', 'Remo con barra inclinado']
+  };
+  const IMPLEMENTS = ['barra z', 'barra', 'mancuernas', 'mancuerna', 'máquina', 'disco', 'chaleco', 'kettlebell', 'cuerda', 'polea', 'balón/mancuerna', 'balón'];
+  const EX_HEADS = ['sentadilla', 'prensa', 'hack', 'remo', 'jalón', 'dominadas', 'peso', 'curl', 'enrollamiento', 'extensión', 'press', 'pallof', 'rotaciones', 'zercher', 'face-pulls', 'hip', 'puente', 'flexiones', 'fondos', 'vuelos', 'power'];
+  const variantCache = {};
+  function cap(s) { s = String(s).trim(); return s.charAt(0).toUpperCase() + s.slice(1); }
+  function splitOptions(name) {
+    if (variantCache[name] !== undefined) return variantCache[name];
+    let out = null;
+    const n = String(name || '');
+    if (VARIANT_OVERRIDES[n]) out = VARIANT_OVERRIDES[n];
+    else {
+      let base = n, suffix = '';
+      const m = n.match(/^(.*?)(\s*\([^)]*\))$/);
+      if (m && / o /.test(m[1])) { base = m[1]; suffix = m[2]; }
+      const i = base.lastIndexOf(' o ');
+      if (i > 0) {
+        const L = base.slice(0, i).trim(), R = base.slice(i + 3).trim();
+        const rl = R.toLowerCase();
+        const impl = IMPLEMENTS.find(w => rl === w || rl.startsWith(w + ' ') || rl.startsWith('con ' + w));
+        if (impl) {
+          // misma acción, otra herramienta: "… con barra o mancuernas"
+          const ll = L.toLowerCase();
+          let pos = -1;
+          IMPLEMENTS.forEach(w => { const p = ll.lastIndexOf(w); if (p > pos) pos = p; });
+          let prefix = pos > 0 ? L.slice(0, pos).trim() : L;
+          prefix = prefix.replace(/\s+(con|en)$/i, '');
+          const r2 = rl.startsWith('con ') ? R : ((/^(máquina|polea)/.test(rl) ? 'en ' : 'con ') + R);
+          out = [L, `${prefix} ${r2}`];
+        } else if (/^[A-ZÁÉÍÓÚ]/.test(R) || EX_HEADS.includes(rl.split(/\s+/)[0])) {
+          out = [L, cap(R)];
+        } else if (!/\s/.test(R)) {
+          out = [L, L.replace(/\S+$/, R)];
+        } else {
+          out = [L, cap(R)];
+        }
+        if (out && suffix) out = out.map(x => x + suffix);
+      }
+    }
+    variantCache[name] = out;
+    return out;
+  }
+  function variantKey(base) { return normalizeExKey(base); }
+  function chosenVariant(base) {
+    const opts = splitOptions(base);
+    if (!opts) return base;
+    const idx = (state.variantPick && state.variantPick[variantKey(base)]) || 0;
+    return opts[idx] || opts[0];
+  }
+
+  function getActiveExerciseName(blockId, week, ex) { return chosenVariant(baseExerciseName(blockId, week, ex)); }
+  // Migra registros guardados con el nombre doble ("A o B") a la primera opción
+  function migrateVariantLogs() {
+    if (!state.variantPick) state.variantPick = {};
+    if (state.variantMigrated) return;
+    const seen = new Set();
+    ANNUAL_BLOCKS.forEach(b => b.days.forEach(d => d.exercises.forEach(ex => [ex.name].concat(ex.replacements || []).forEach(n => {
+      const opts = splitOptions(n); if (!opts || seen.has(n)) return; seen.add(n);
+      const oldK = normalizeExKey(n), newK = normalizeExKey(opts[0]);
+      const old = state.workoutLogs[oldK];
+      if (Array.isArray(old) && old.length) {
+        if (!Array.isArray(state.workoutLogs[newK])) state.workoutLogs[newK] = [];
+        old.forEach(l => { if (!state.workoutLogs[newK].some(x => x.block === l.block && x.week === l.week)) state.workoutLogs[newK].push(l); });
+        delete state.workoutLogs[oldK];
+      }
+    }))));
+    state.variantMigrated = true;
+  }
+  function baseExerciseName(blockId, week, ex) {
     const swapKey = `b${blockId}_w${week}_${ex.id}`;
     if (state.exerciseSwaps[swapKey]) return state.exerciseSwaps[swapKey];
     // Also check if swapped earlier in same block
@@ -2128,6 +2204,7 @@
      6. ENTRENAMIENTO
      ========================================================================= */
   function renderEntrenamiento() {
+    migrateVariantLogs();
     const container = document.getElementById('view-entrenamiento');
     const block = ANNUAL_BLOCKS.find(b => b.id === state.currentBlock) || ANNUAL_BLOCKS[0];
     const day = block.days.find(d => d.id === state.currentDayId) || block.days[0];
@@ -2154,6 +2231,9 @@
       const curRir = curLog && curLog.rir !== undefined && curLog.rir !== null && curLog.rir !== '' ? curLog.rir : '';
       const curMode = curLog ? curLog.mode : 'up';
       const circ = circuitFor(name);
+      const baseName = baseExerciseName(block.id, week, ex);
+      const opts = splitOptions(baseName);
+      const varHtml = opts ? `<div class="seg var">${opts.map((o, i) => `<button class="btn-variant ${o === name ? 'on' : ''}" data-base="${escapeHtml(baseName)}" data-idx="${i}" data-ex-id="${ex.id}">${escapeHtml(o)}</button>`).join('')}</div>` : '';
       const isSaved = Boolean(curLog && (curLog.weight !== '' || curLog.reps !== '' || (curLog.sub && Object.keys(curLog.sub).length)));
       let metaParts = [repLabel(ex)];
       if (ex.superset) metaParts.push(`superserie ${ex.superset}`);
@@ -2167,6 +2247,7 @@
         const v = (o, f) => (o && o[f] !== undefined && o[f] !== null ? o[f] : '');
         body = `
           <div class="body">
+            ${varHtml}
             ${ex.note ? `<p class="small muted">${escapeHtml(ex.note)}</p>` : ''}
             <ul class="circ">${circ.map((c, i) => {
               const cur = curLog && curLog.sub ? curLog.sub[c.k] : null;
@@ -2207,6 +2288,7 @@
         const attrs = `data-ex-id="${ex.id}" data-ex-name="${escapeHtml(name)}"`;
         body = `
           <div class="body">
+            ${varHtml}
             <p class="advice">${advice.text}</p>
             ${ex.note ? `<p class="small muted">${escapeHtml(ex.note)}</p>` : ''}
             <div class="grid4">
@@ -2385,6 +2467,26 @@
       return entry;
     }
 
+    document.querySelectorAll('.btn-variant').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const base = btn.dataset.base, idx = Number(btn.dataset.idx);
+        const opts = splitOptions(base); if (!opts) return;
+        const from = chosenVariant(base), to = opts[idx];
+        if (from === to) return;
+        // si ya anotaste esta semana con la otra opción, el registro se pasa a la elegida
+        const fk = normalizeExKey(from), tk = normalizeExKey(to);
+        const arr = state.workoutLogs[fk] || [];
+        const i = arr.findIndex(l => l.block === block.id && l.week === week);
+        if (i >= 0 && !(state.workoutLogs[tk] || []).some(l => l.block === block.id && l.week === week)) {
+          if (!Array.isArray(state.workoutLogs[tk])) state.workoutLogs[tk] = [];
+          state.workoutLogs[tk].push(arr.splice(i, 1)[0]);
+        }
+        if (!state.variantPick) state.variantPick = {};
+        state.variantPick[variantKey(base)] = idx;
+        saveState(); renderEntrenamiento();
+      });
+    });
+
     function refreshCircuitRow(exId, exName, entry) {
       const li = document.querySelector(`[data-ex-li="${exId}"]`);
       const ex = day.exercises.find(e => e.id === exId);
@@ -2459,7 +2561,7 @@
       btn.addEventListener('click', () => {
         const ex = day.exercises.find(e => e.id === btn.dataset.exId);
         if (!ex) return;
-        const activeName = getActiveExerciseName(block.id, week, ex);
+        const activeName = baseExerciseName(block.id, week, ex);
         const options = [ex.name, ...ex.replacements];
         openModal(`
           ${sheetHead('Cambiar ejercicio', ex.code)}
@@ -3252,7 +3354,7 @@
       'Sentadilla trasera con barra', 'Peso muerto rumano con barra o mancuernas', 'Hip thrust con barra',
       'Press de pecho con mancuernas o barra', 'Dominadas o jalón al pecho agarre neutro',
       'Remo bajo en polea agarre neutro o remo con barra', 'Zercher split squat'
-    ];
+    ].map(chosenVariant);
     Object.keys(state.workoutLogs).forEach(k => {
       if (state.workoutLogs[k].length > 0 && !keyExercises.some(e => normalizeExKey(e) === k)) {
         const pretty = k.replace(/_/g, ' ');
@@ -3508,6 +3610,7 @@
   async function bootstrap() {
     attachPwaManifest();
     await loadStateFromStorage();
+    migrateVariantLogs();
     bindGlobalEvents();
     restoreTimer();
     syncPlanFromCalendar();
