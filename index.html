@@ -1217,8 +1217,11 @@
   const IDB_NAME = 'MauroProPWA_DB';
   const IDB_STORE = 'stateStore';
 
+  // El día de la app empieza a las 4 de la mañana (lo de la madrugada cuenta para el día anterior)
+  const DAY_START_HOUR = 4;
+  function appNow() { return new Date(Date.now() - DAY_START_HOUR * 3600000); }
   function getTodayStr() {
-    const d = new Date();
+    const d = appNow();
     const y = d.getFullYear();
     const m = String(d.getMonth() + 1).padStart(2, '0');
     const day = String(d.getDate()).padStart(2, '0');
@@ -1958,7 +1961,7 @@
   function ymdOf(d) { return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
   function parseYmd(str) { const [y, m, d] = String(str).split('-').map(Number); return new Date(y, m - 1, d); }
   function fridayOfThisWeek() {
-    const n = new Date();
+    const n = appNow();
     const d = new Date(n.getFullYear(), n.getMonth(), n.getDate());
     d.setDate(d.getDate() - ((d.getDay() - 5 + 7) % 7));
     return d;
@@ -1983,7 +1986,7 @@
       if (hadWeek) setTimeout(() => showToast(`Nueva semana: Bloque ${nb} · Semana ${nw}`), 400);
     }
     const today = getTodayStr();
-    const dayId = WEEKDAY_TO_DAY[new Date().getDay()];
+    const dayId = WEEKDAY_TO_DAY[appNow().getDay()];
     if (dayId && state.lastAutoDay !== today) {
       state.currentDayId = dayId;
       state.lastAutoDay = today;
@@ -1993,9 +1996,16 @@
     if (changed) saveState();
     return changed;
   }
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && syncPlanFromCalendar() && state.activeTab === 'entrenamiento') renderEntrenamiento();
-  });
+  // Revisa el cambio de día al volver a la app y cada minuto mientras está abierta
+  function checkNewDay() {
+    if (typeof state === 'undefined' || !state || !state.dailyMeals) return;
+    const a = syncPlanFromCalendar();
+    const b = rolloverMealsDay();
+    if (b) saveState();
+    if (a || b) { mealViewDate = null; renderCurrentTab(); }
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) checkNewDay(); });
+  setInterval(checkNewDay, 60000);
 
   /* =========================================================================
      6. ENTRENAMIENTO
@@ -2307,33 +2317,251 @@
 
   /* =========================================================================
      7. COMIDAS
+     - El día cambia solo a las 4 de la mañana (lo de ayer queda guardado).
+     - Con las flechas se ven y se corrigen días anteriores.
+     - "Comí otra cosa": registra lo que comiste fuera del plan y estima sus macros.
      ========================================================================= */
-  function getSelectedMeal(slot) {
-    const id = state.dailyMeals.selected[slot];
+  const MEAL_SLOTS = [
+    { key: 'desayuno', label: 'Desayuno' },
+    { key: 'almuerzo', label: 'Almuerzo' },
+    { key: 'merienda', label: 'Merienda' },
+    { key: 'cena', label: 'Cena' }
+  ];
+  let mealViewDate = null; // null = hoy
+
+  function shiftDateStr(str, n) {
+    const [y, m, d] = str.split('-').map(Number);
+    const x = new Date(y, m - 1, d + n);
+    return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
+  }
+  function dayLabel(str) {
+    const today = getTodayStr();
+    if (str === today) return 'Hoy';
+    if (str === shiftDateStr(today, -1)) return 'Ayer';
+    const [y, m, d] = str.split('-').map(Number);
+    const wd = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'][new Date(y, m - 1, d).getDay()];
+    return `${wd} ${d}/${m}`;
+  }
+
+  // Pasa el día: guarda el de ayer en el historial y arranca uno limpio
+  function rolloverMealsDay() {
+    const today = getTodayStr();
+    const dm = state.dailyMeals;
+    if (!dm.date) dm.date = today;
+    if (dm.date === today) return false;
+    if (!state.mealHistory) state.mealHistory = {};
+    state.mealHistory[dm.date] = {
+      selected: Object.assign({}, dm.selected),
+      checked: Object.assign({}, dm.checked),
+      custom: Object.assign({}, dm.custom || {}),
+      waterMl: dm.waterMl || 0
+    };
+    const keys = Object.keys(state.mealHistory).sort();
+    while (keys.length > 60) delete state.mealHistory[keys.shift()];
+    dm.date = today;
+    dm.checked = { desayuno: false, almuerzo: false, merienda: false, cena: false };
+    dm.custom = {};
+    dm.waterMl = 0;
+    return true;
+  }
+
+  // Registro del día que se está mirando (hoy o uno anterior)
+  function dayRec(date) {
+    if (!date || date === getTodayStr()) { if (!state.dailyMeals.custom) state.dailyMeals.custom = {}; return state.dailyMeals; }
+    if (!state.mealHistory) state.mealHistory = {};
+    if (!state.mealHistory[date]) {
+      state.mealHistory[date] = { selected: Object.assign({}, state.dailyMeals.selected), checked: {}, custom: {}, waterMl: 0 };
+    }
+    const r = state.mealHistory[date];
+    if (!r.custom) r.custom = {};
+    if (!r.checked) r.checked = {};
+    return r;
+  }
+
+  function getSelectedMeal(slot, rec) {
+    rec = rec || state.dailyMeals;
+    const id = rec.selected[slot];
     const list = MEAL_DATABASE[slot];
     return list.find(m => m.id === id) || list[0];
+  }
+  // Lo que cuenta para ese momento: lo comido fuera del plan, o la comida del plan
+  function effectiveMeal(slot, rec) {
+    const c = rec.custom && rec.custom[slot];
+    if (c) return { name: c.text, detail: c.text, kcal: Number(c.kcal) || 0, prot: Number(c.prot) || 0, carb: Number(c.carb) || 0, fat: Number(c.fat) || 0, custom: true };
+    return getSelectedMeal(slot, rec);
+  }
+
+  /* ---------- estimación aproximada de comidas fuera del plan ---------- */
+  // [palabras clave, nombre, kcal, P, C, G] por unidad o porción típica
+  const FOOD_GUESS = [
+    [['de miga', 'miga'], 'Sándwich de miga', 130, 5, 12, 7],
+    [['natural'], 'Sándwich natural', 300, 16, 34, 10],
+    [['sanguch', 'sandwich', 'sanduich', 'sanduiche', 'tostado'], 'Sándwich', 380, 18, 38, 16],
+    [['choripan'], 'Choripán', 550, 20, 40, 34],
+    [['lomito'], 'Lomito completo', 750, 42, 55, 38],
+    [['hamburguesa', 'hamburguer', 'burger'], 'Hamburguesa', 550, 28, 40, 30],
+    [['pancho', 'hot dog', 'cachorro quente'], 'Pancho', 300, 11, 25, 17],
+    [['empanada'], 'Empanada', 290, 11, 27, 15],
+    [['coxinha'], 'Coxinha', 280, 10, 30, 13],
+    [['pao de queijo', 'chipa'], 'Pão de queijo / chipá', 80, 2, 9, 4],
+    [['pizza'], 'Porción de pizza', 285, 12, 33, 11],
+    [['milanesa'], 'Milanesa', 380, 30, 18, 20],
+    [['papas fritas', 'batata frita', 'fritas'], 'Papas fritas (porción)', 365, 4, 48, 17],
+    [['pure'], 'Puré (porción)', 250, 5, 38, 9],
+    [['tarta', 'quiche'], 'Porción de tarta', 330, 12, 28, 19],
+    [['feijoada'], 'Feijoada (plato)', 650, 35, 50, 32],
+    [['acai'], 'Açaí (300 g)', 500, 6, 80, 18],
+    [['burrito', 'wrap', 'fajita'], 'Wrap / burrito', 450, 22, 50, 17],
+    [['sushi', 'roll'], 'Pieza de sushi', 45, 2, 7, 1],
+    [['ravioles', 'noquis', 'ñoquis', 'lasagna', 'lasana', 'canelones'], 'Pasta rellena (plato)', 600, 24, 75, 22],
+    [['fideos', 'pasta', 'macarrao', 'espagueti', 'tallarines'], 'Fideos (plato)', 480, 16, 82, 9],
+    [['arroz'], 'Arroz (plato)', 340, 7, 74, 1],
+    [['asado', 'vacio', 'bife', 'churrasco', 'carne'], 'Carne (porción)', 520, 50, 0, 34],
+    [['pollo', 'frango', 'pechuga'], 'Pollo (porción)', 330, 52, 0, 12],
+    [['pescado', 'peixe', 'merluza', 'salmon'], 'Pescado (porción)', 280, 40, 0, 12],
+    [['cerdo', 'bondiola', 'lombo', 'porco', 'copa'], 'Cerdo (porción)', 400, 40, 0, 26],
+    [['huevo', 'ovo'], 'Huevo', 75, 6, 1, 5],
+    [['ensalada', 'salada'], 'Ensalada', 150, 4, 12, 9],
+    [['facturas', 'factura', 'medialuna', 'croissant'], 'Factura / medialuna', 200, 4, 25, 10],
+    [['alfajor'], 'Alfajor', 250, 3, 35, 11],
+    [['galletita', 'biscoito', 'bolacha'], 'Galletitas (4 unid.)', 180, 3, 26, 7],
+    [['torta', 'bolo', 'budin'], 'Porción de torta', 350, 5, 45, 16],
+    [['helado', 'sorvete'], 'Helado (porción)', 270, 5, 33, 14],
+    [['tostada', 'torrada'], 'Tostada', 80, 3, 14, 1],
+    [['pan', 'pao'], 'Pan (porción)', 135, 4, 27, 1],
+    [['queso', 'queijo'], 'Queso (porción)', 110, 7, 0, 9],
+    [['yogur', 'iogurte'], 'Yogur', 150, 8, 20, 4],
+    [['banana'], 'Banana', 105, 1, 27, 0],
+    [['manzana', 'maca'], 'Manzana', 95, 0, 25, 0],
+    [['fruta'], 'Fruta', 80, 1, 20, 0],
+    [['licuado', 'batido', 'vitamina', 'smoothie'], 'Licuado', 250, 8, 40, 6],
+    [['proteina', 'whey', 'scoop'], 'Proteína (1 scoop)', 120, 24, 3, 2],
+    [['cafe con leche', 'cortado', 'capuccino', 'cappuccino'], 'Café con leche', 120, 6, 10, 6],
+    [['gaseosa', 'coca', 'refrigerante', 'refresco'], 'Gaseosa (vaso)', 140, 0, 35, 0],
+    [['cerveza', 'cerveja', 'birra'], 'Cerveza (lata)', 150, 1, 13, 0],
+    [['mani', 'amendoim', 'nueces', 'frutos secos', 'castanha'], 'Frutos secos (puñado)', 170, 7, 6, 14]
+  ];
+  const NUM_WORDS = { un: 1, uno: 1, una: 1, um: 1, uma: 1, dos: 2, dois: 2, duas: 2, tres: 3, 'três': 3, cuatro: 4, quatro: 4, cinco: 5, seis: 6, medio: 0.5, media: 0.5, meio: 0.5, meia: 0.5 };
+  function norm(s) { return String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, ''); }
+
+  function guessLocal(text) {
+    const parts = norm(text).split(/,|\+|;|\n| y | e | mas /).map(s => s.trim()).filter(Boolean);
+    const found = [];
+    const tot = { kcal: 0, prot: 0, carb: 0, fat: 0 };
+    parts.forEach(part => {
+      const hit = FOOD_GUESS.find(f => f[0].some(k => part.includes(norm(k))));
+      if (!hit) return;
+      let qty = 1;
+      const num = part.match(/(\d+(?:[.,]\d+)?)/);
+      if (num) qty = Number(num[1].replace(',', '.'));
+      else { const w = part.split(/\s+/).find(x => NUM_WORDS[x] !== undefined); if (w) qty = NUM_WORDS[w]; }
+      if (!num && !part.split(/\s+/).some(x => NUM_WORDS[x] !== undefined) && hit[0].some(k => part.includes(norm(k) + 's') || part.includes(norm(k) + 'es'))) qty = 2;
+      if (!(qty > 0) || qty > 20) qty = 1;
+      tot.kcal += hit[2] * qty; tot.prot += hit[3] * qty; tot.carb += hit[4] * qty; tot.fat += hit[5] * qty;
+      found.push(`${qty !== 1 ? String(qty).replace('.', ',') + ' × ' : ''}${hit[1]}`);
+    });
+    if (!found.length) return null;
+    return { kcal: Math.round(tot.kcal), prot: Math.round(tot.prot), carb: Math.round(tot.carb), fat: Math.round(tot.fat), detail: found.join(' + ') };
+  }
+
+  async function guessGemini(text) {
+    const key = state.settings.geminiApiKey;
+    if (!key || !navigator.onLine) return null;
+    try {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(key)}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: `Estimá calorías y macros de esta comida, con porciones típicas de Argentina/Brasil si no se aclaran. Respondé solo JSON: {"kcal":n,"prot":n,"carb":n,"fat":n,"detail":"desglose breve en español"}. Comida: ${text}` }] }],
+          generationConfig: { responseMimeType: 'application/json', temperature: 0.2 }
+        })
+      });
+      const data = await res.json();
+      const txt = data.candidates[0].content.parts.map(p => p.text).join('');
+      const j = JSON.parse(txt);
+      if (!(Number(j.kcal) > 0)) return null;
+      return { kcal: Math.round(j.kcal), prot: Math.round(j.prot || 0), carb: Math.round(j.carb || 0), fat: Math.round(j.fat || 0), detail: String(j.detail || '') + ' · Gemini' };
+    } catch (e) { return null; }
+  }
+
+  function openCustomMeal(slot, date) {
+    const rec = dayRec(date);
+    const label = MEAL_SLOTS.find(s => s.key === slot).label;
+    const c = rec.custom[slot] || { text: '', kcal: '', prot: '', carb: '', fat: '' };
+    openModal(`
+      ${sheetHead('¿Qué comiste?', `${label} · ${dayLabel(date || getTodayStr())}`)}
+      <div style="display:grid; gap:14px">
+        <textarea id="cm-text" class="input" rows="2" placeholder="Ej: 2 sánguches naturales y una gaseosa">${escapeHtml(c.text)}</textarea>
+        <button id="cm-calc" class="chip" style="justify-self:start">Calcular aproximado</button>
+        <p id="cm-detail" class="small muted"></p>
+        <div class="grid4">
+          <label class="field"><span>kcal</span><input id="cm-kcal" class="input" type="number" inputmode="numeric" value="${c.kcal}" /></label>
+          <label class="field"><span>Prot</span><input id="cm-prot" class="input" type="number" inputmode="numeric" value="${c.prot}" /></label>
+          <label class="field"><span>Carb</span><input id="cm-carb" class="input" type="number" inputmode="numeric" value="${c.carb}" /></label>
+          <label class="field"><span>Grasa</span><input id="cm-fat" class="input" type="number" inputmode="numeric" value="${c.fat}" /></label>
+        </div>
+        <p class="small muted">Es una estimación: si sabés las cantidades reales, corregí los números.</p>
+        <button id="cm-save" class="btn-block solid" style="margin-top:4px">Guardar</button>
+        ${rec.custom[slot] ? '<button id="cm-del" class="link" style="justify-self:center">Volver a la comida del plan</button>' : ''}
+      </div>
+    `);
+    document.getElementById('modal-close-x').addEventListener('click', closeModal);
+    const fill = (g) => {
+      document.getElementById('cm-kcal').value = g.kcal; document.getElementById('cm-prot').value = g.prot;
+      document.getElementById('cm-carb').value = g.carb; document.getElementById('cm-fat').value = g.fat;
+      document.getElementById('cm-detail').textContent = g.detail;
+    };
+    const calc = async () => {
+      const text = document.getElementById('cm-text').value.trim();
+      if (!text) return;
+      const btn = document.getElementById('cm-calc');
+      btn.textContent = 'Calculando…'; btn.disabled = true;
+      const g = (await guessGemini(text)) || guessLocal(text);
+      btn.textContent = 'Calcular aproximado'; btn.disabled = false;
+      if (g) fill(g);
+      else document.getElementById('cm-detail').textContent = 'No la reconocí: cargá los números a mano (o poné tu clave de Gemini en Ajustes para que calcule cualquier comida).';
+    };
+    document.getElementById('cm-calc').addEventListener('click', calc);
+    document.getElementById('cm-save').addEventListener('click', async () => {
+      const text = document.getElementById('cm-text').value.trim();
+      if (!text) { document.getElementById('cm-text').focus(); return; }
+      if (document.getElementById('cm-kcal').value === '') await calc();
+      rec.custom[slot] = {
+        text,
+        kcal: Number(document.getElementById('cm-kcal').value) || 0,
+        prot: Number(document.getElementById('cm-prot').value) || 0,
+        carb: Number(document.getElementById('cm-carb').value) || 0,
+        fat: Number(document.getElementById('cm-fat').value) || 0
+      };
+      rec.checked[slot] = true;
+      saveState(); closeModal(); renderAlimentacion();
+      showToast('Comida registrada');
+    });
+    const del = document.getElementById('cm-del');
+    if (del) del.addEventListener('click', () => { delete rec.custom[slot]; saveState(); closeModal(); renderAlimentacion(); });
   }
 
   function renderAlimentacion() {
     const container = document.getElementById('view-alimentacion');
-    const slots = [
-      { key: 'desayuno', label: 'Desayuno' },
-      { key: 'almuerzo', label: 'Almuerzo' },
-      { key: 'merienda', label: 'Merienda' },
-      { key: 'cena', label: 'Cena' }
-    ];
-    const activeMeals = slots.map(s => ({ slot: s, meal: getSelectedMeal(s.key) }));
+    if (rolloverMealsDay()) saveState();
+    const today = getTodayStr();
+    if (mealViewDate && mealViewDate >= today) mealViewDate = null;
+    const viewDate = mealViewDate || today;
+    const isToday = viewDate === today;
+    const rec = dayRec(viewDate);
+
+    const activeMeals = MEAL_SLOTS.map(s => ({ slot: s, meal: effectiveMeal(s.key, rec) }));
     const totals = activeMeals.reduce((a, { meal }) => {
       a.kcal += meal.kcal; a.prot += meal.prot; a.carb += meal.carb; a.fat += meal.fat; return a;
     }, { kcal: 0, prot: 0, carb: 0, fat: 0 });
-    const doneCount = slots.filter(s => state.dailyMeals.checked[s.key]).length;
-    const water = state.dailyMeals.waterMl;
+    const eaten = activeMeals.filter(({ slot }) => rec.checked[slot.key]).reduce((a, { meal }) => a + meal.kcal, 0);
+    const doneCount = MEAL_SLOTS.filter(s => rec.checked[s.key]).length;
+    const water = rec.waterMl || 0;
     const goal = state.dailyMeals.waterGoalMl;
     const waterPct = Math.min(100, Math.round((water / goal) * 100));
 
     const mult = state.dailyMeals.shopMultiplier || 1;
     const shopMap = {};
-    activeMeals.forEach(({ meal }) => (meal.shop || []).forEach(ing => {
+    MEAL_SLOTS.forEach(s => (getSelectedMeal(s.key).shop || []).forEach(ing => {
       const k = `${ing.item}__${ing.unit}`;
       if (!shopMap[k]) shopMap[k] = { item: ing.item, qty: 0, unit: ing.unit };
       shopMap[k].qty += ing.qty * mult;
@@ -2341,7 +2569,7 @@
     const shopList = Object.values(shopMap).sort((a, b) => a.item.localeCompare(b.item));
 
     const mealsHtml = activeMeals.map(({ slot, meal }) => {
-      const checked = Boolean(state.dailyMeals.checked[slot.key]);
+      const checked = Boolean(rec.checked[slot.key]);
       const isOpen = openMealSlot === slot.key;
       return `
         <li class="${checked ? 'done' : ''}">
@@ -2349,16 +2577,19 @@
             <button class="btn-check-meal check ${checked ? 'on' : ''}" data-slot="${slot.key}" aria-label="Marcar">✓</button>
             <button class="row-btn" data-toggle-meal="${slot.key}">
               <span class="row-main">
-                <span class="row-meta" style="margin:0 0 3px">${slot.label}</span>
+                <span class="row-meta" style="margin:0 0 3px">${slot.label}${meal.custom ? ` · fuera del plan · ${meal.kcal} kcal` : ''}</span>
                 <span class="row-title">${escapeHtml(meal.name)}</span>
               </span>
             </button>
           </div>
           ${isOpen ? `
             <div class="body" style="padding-left:40px">
-              <p class="small">${escapeHtml(meal.detail)}</p>
+              ${meal.custom ? '' : `<p class="small">${escapeHtml(meal.detail)}</p>`}
               <p class="small muted">${meal.kcal} kcal · P ${meal.prot} · C ${meal.carb} · G ${meal.fat} g</p>
-              <div><button class="btn-replace-meal link" data-slot="${slot.key}">Cambiar por otra</button></div>
+              <div class="actions">
+                <button class="btn-custom-meal link" data-slot="${slot.key}">${meal.custom ? 'Editar lo que comí' : 'Comí otra cosa'}</button>
+                ${meal.custom || !isToday ? '' : `<button class="btn-replace-meal link" data-slot="${slot.key}">Cambiar por otra</button>`}
+              </div>
             </div>` : ''}
         </li>`;
     }).join('');
@@ -2378,10 +2609,16 @@
     const t = MACRO_TARGETS;
     container.innerHTML = `
       <section class="head">
-        <p class="label">Hoy · ${doneCount} de 4</p>
+        <div class="between" style="align-items:center">
+          <button id="btn-day-prev" class="pill" aria-label="Día anterior">‹</button>
+          <p class="label" style="text-align:center">${dayLabel(viewDate)} · ${doneCount} de 4</p>
+          <button id="btn-day-next" class="pill" aria-label="Día siguiente" ${isToday ? 'style="visibility:hidden"' : ''}>›</button>
+        </div>
         <div class="big">${fmtInt(totals.kcal)}<span class="unit">kcal</span></div>
-        <p class="muted">P ${totals.prot} · C ${totals.carb} · G ${totals.fat} g</p>
+        <p class="muted">P ${totals.prot} · C ${totals.carb} · G ${totals.fat} g · comido ${fmtInt(eaten)}</p>
       </section>
+
+      ${isToday ? '' : `<div class="note"><span>Estás viendo ${dayLabel(viewDate).toLowerCase()}. Los cambios se guardan en ese día.</span><button id="btn-day-today" class="link" style="justify-self:start">Volver a hoy →</button></div>`}
 
       <ul class="list">${mealsHtml}</ul>
 
@@ -2398,21 +2635,32 @@
         </div>
       </section>
 
+      ${isToday ? `
       <div class="folds">
         ${fold('shop', 'Lista de compras', shopHtml)}
         ${fold('macros', 'Metas del día', `<p class="small">${t.kcalMin}–${t.kcalMax} kcal · P ${t.protMin}–${t.protMax} · C ${t.carbMin}–${t.carbMax} · G ${t.fatMin}–${t.fatMax} g</p>
-          <p class="small muted">Todo cocido y económico. Sin frutas (solo coco), sin tomate, sin legumbres, sin latas ni atún.</p>`)}
+          <p class="small muted">Todo cocido y económico. Sin frutas (solo coco), sin tomate, sin legumbres, sin latas ni atún. El día cambia solo a las 4 de la mañana.</p>`)}
       </div>
-
-      <button id="btn-rotate-menu" class="btn-block">Rotar menú del día</button>
+      <button id="btn-rotate-menu" class="btn-block">Rotar menú del día</button>` : ''}
     `;
 
     bindFolds(container);
-    attachAlimentacionEvents();
+    attachAlimentacionEvents(viewDate, rec);
   }
 
-  function attachAlimentacionEvents() {
-    document.getElementById('btn-rotate-menu').addEventListener('click', () => {
+  function attachAlimentacionEvents(viewDate, rec) {
+    const today = getTodayStr();
+    document.getElementById('btn-day-prev').addEventListener('click', () => {
+      mealViewDate = shiftDateStr(viewDate, -1); openMealSlot = null; renderAlimentacion();
+    });
+    document.getElementById('btn-day-next').addEventListener('click', () => {
+      const n = shiftDateStr(viewDate, 1); mealViewDate = n >= today ? null : n; openMealSlot = null; renderAlimentacion();
+    });
+    const toToday = document.getElementById('btn-day-today');
+    if (toToday) toToday.addEventListener('click', () => { mealViewDate = null; openMealSlot = null; renderAlimentacion(); });
+
+    const rot = document.getElementById('btn-rotate-menu');
+    if (rot) rot.addEventListener('click', () => {
       ['desayuno', 'almuerzo', 'merienda', 'cena'].forEach(slot => {
         const list = MEAL_DATABASE[slot];
         if (slot === 'desayuno' && Math.random() < 0.65) {
@@ -2435,9 +2683,11 @@
 
     document.querySelectorAll('.btn-check-meal').forEach(btn => btn.addEventListener('click', () => {
       const slot = btn.dataset.slot;
-      state.dailyMeals.checked[slot] = !state.dailyMeals.checked[slot];
+      rec.checked[slot] = !rec.checked[slot];
       saveState(); renderAlimentacion();
     }));
+
+    document.querySelectorAll('.btn-custom-meal').forEach(btn => btn.addEventListener('click', () => openCustomMeal(btn.dataset.slot, viewDate)));
 
     document.querySelectorAll('.btn-replace-meal').forEach(btn => btn.addEventListener('click', () => {
       const slot = btn.dataset.slot;
@@ -2460,7 +2710,7 @@
     }));
 
     document.querySelectorAll('.btn-water').forEach(btn => btn.addEventListener('click', () => {
-      state.dailyMeals.waterMl = Math.max(0, state.dailyMeals.waterMl + Number(btn.dataset.water));
+      rec.waterMl = Math.max(0, (rec.waterMl || 0) + Number(btn.dataset.water));
       saveState(); renderAlimentacion();
     }));
 
@@ -3066,6 +3316,7 @@
     bindGlobalEvents();
     restoreTimer();
     syncPlanFromCalendar();
+    if (rolloverMealsDay()) saveState();
     updateTimerUI();
     updateSyncUI('offline', navigator.onLine ? 'Local (Sin nube)' : 'Modo Offline');
     if (state.settings && state.settings.firebaseConfigStr) initFirebaseFromConfig(state.settings.firebaseConfigStr);
