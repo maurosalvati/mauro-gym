@@ -139,6 +139,9 @@
     input[type="number"]::-webkit-inner-spin-button, input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
     input[type="number"] { -moz-appearance: textfield; }
     .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+    .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .circ { list-style: none; display: grid; gap: 14px; }
+    .circ-name { display: block; font-size: 14px; font-weight: 500; margin-bottom: 8px; }
     .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
 
     /* Lists */
@@ -294,7 +297,7 @@
       <button id="btn-timer-plus" class="chip">+15s</button>
       <button id="btn-timer-reset" class="chip">Reset</button>
     </div>
-    <div style="display:flex; gap:18px; margin-top:10px"><button id="btn-timer-bg" class="link">Temporizador del iPhone: sí</button><button id="btn-timer-help" class="link">Cómo configurarlo</button></div>
+    <div style="display:flex; flex-wrap:wrap; gap:4px 18px; margin-top:10px"><button id="btn-timer-push" class="link">Aviso bloqueado: no</button><button id="btn-timer-bg" class="link">Atajos del iPhone: no</button></div>
   </div>
 
   <nav class="bottom" id="mobile-nav">
@@ -1696,18 +1699,30 @@
     endAt: null
   };
 
+  let beepCtx = null;
+  // Se llama desde un toque: iOS solo deja sonar audio que se "desbloqueó" con un toque
+  function unlockAudio() {
+    try {
+      if (navigator.audioSession) navigator.audioSession.type = 'ambient';
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!beepCtx) beepCtx = new AudioCtx();
+      if (beepCtx.state !== 'running') beepCtx.resume();
+      const b = beepCtx.createBuffer(1, 1, 22050); const src = beepCtx.createBufferSource(); src.buffer = b; src.connect(beepCtx.destination); src.start(0);
+    } catch (e) {}
+  }
   function playBeep() {
     if (timerState.muted) return;
     try {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      [0, 0.22, 0.44].forEach((delay) => {
+      if (!beepCtx) return;
+      if (beepCtx.state !== 'running') beepCtx.resume();
+      const ctx = beepCtx;
+      [0, 0.22, 0.44, 1.0, 1.22, 1.44].forEach((delay) => {
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
         osc.type = 'sine';
         osc.frequency.value = 880;
-        gain.gain.setValueAtTime(0.2, ctx.currentTime + delay);
+        gain.gain.setValueAtTime(0.6, ctx.currentTime + delay);
         gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + delay + 0.16);
         osc.connect(gain);
         gain.connect(ctx.destination);
@@ -1799,7 +1814,75 @@
   let alarmAudio = null;
   let alarmUrl = null;
   timerState.bgAlarm = false;
-  timerState.native = (function () { try { return localStorage.getItem('mauro_native_timer') !== 'off'; } catch (e) { return true; } })();
+  timerState.native = (function () { try { return localStorage.getItem('mauro_native_timer') === 'on'; } catch (e) { return false; } })();
+
+  /* Aviso con el celular bloqueado: notificación programada con ntfy (app gratis).
+     Suena como una notificación normal: no corta la música. */
+  timerState.push = (function () { try { return localStorage.getItem('mauro_push_on') === 'on'; } catch (e) { return false; } })();
+  let pushMsg = null; // { topic, id }
+  function pushTopic() {
+    try {
+      let t = localStorage.getItem('mauro_push_topic');
+      if (!t) { t = 'mauro-descanso-' + Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 6); localStorage.setItem('mauro_push_topic', t); }
+      return t;
+    } catch (e) { return 'mauro-descanso'; }
+  }
+  function cancelPush() {
+    if (!pushMsg) return;
+    const m = pushMsg; pushMsg = null;
+    try { fetch(`https://ntfy.sh/${encodeURIComponent(m.topic)}/${encodeURIComponent(m.id)}`, { method: 'DELETE' }).catch(() => {}); } catch (e) {}
+  }
+  function schedulePush(seconds) {
+    cancelPush();
+    if (!timerState.push || timerState.muted || seconds < 10 || !navigator.onLine) return;
+    const topic = pushTopic();
+    const at = Math.round(Date.now() / 1000 + seconds);
+    const url = `https://ntfy.sh/${encodeURIComponent(topic)}?delay=${at}&title=${encodeURIComponent('Descanso terminado')}&priority=5&tags=stopwatch`;
+    fetch(url, { method: 'POST', body: '¡A la próxima serie! 💪' })
+      .then(r => r.json()).then(j => { if (timerState.running) pushMsg = { topic, id: j.sequence_id || j.id }; else if (j && j.id) { pushMsg = { topic, id: j.sequence_id || j.id }; cancelPush(); } })
+      .catch(() => showToast('No se pudo programar el aviso (¿sin internet?)', true));
+  }
+  function openPushHelp() {
+    const topic = pushTopic();
+    openModal(`
+      ${sheetHead('Aviso con el celular bloqueado', 'Se configura una sola vez')}
+      <ol class="small" style="padding-left:18px; display:grid; gap:10px">
+        <li>Instalá la app gratis <b>ntfy</b> desde la App Store y permití las notificaciones.</li>
+        <li>En ntfy tocá <b>+</b> y suscribite a este tema (copialo exacto):</li>
+      </ol>
+      <div style="display:flex; gap:8px; margin:12px 0">
+        <input id="push-topic" class="input" readonly value="${topic}" style="font-size:14px; text-align:left" />
+        <button id="push-copy" class="chip">Copiar</button>
+      </div>
+      <ol class="small" start="3" style="padding-left:18px; display:grid; gap:10px">
+        <li>Volvé acá y activá el aviso. Probalo con el botón de abajo: en 10 segundos te llega.</li>
+      </ol>
+      <div class="actions" style="margin-top:16px">
+        <button id="push-toggle" class="chip ${timerState.push ? 'on' : ''}">Aviso bloqueado: ${timerState.push ? 'activado' : 'apagado'}</button>
+        <button id="push-test" class="link">Probar (10 s)</button>
+      </div>
+      <p class="small muted" style="margin-top:14px">Suena como cualquier notificación: no corta tu música. Si el descanso termina con la app abierta, suena el pitido de la app y la notificación se cancela.</p>
+    `);
+    document.getElementById('modal-close-x').addEventListener('click', closeModal);
+    document.getElementById('push-copy').addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(topic); showToast('Tema copiado'); } catch (e) { document.getElementById('push-topic').select(); }
+    });
+    document.getElementById('push-toggle').addEventListener('click', () => {
+      timerState.push = !timerState.push;
+      try { localStorage.setItem('mauro_push_on', timerState.push ? 'on' : 'off'); } catch (e) {}
+      if (!timerState.push) cancelPush();
+      paintTimerOptions(); openPushHelp();
+    });
+    document.getElementById('push-test').addEventListener('click', () => {
+      fetch(`https://ntfy.sh/${encodeURIComponent(topic)}?delay=10s&title=${encodeURIComponent('Prueba de descanso')}&priority=5&tags=stopwatch`, { method: 'POST', body: 'Si ves esto, el aviso funciona ✅' })
+        .then(() => showToast('Enviado: llega en 10 segundos. Bloqueá el celular.'))
+        .catch(() => showToast('No se pudo enviar (¿sin internet?)', true));
+    });
+  }
+  function paintTimerOptions() {
+    const a = document.getElementById('btn-timer-push'); if (a) a.textContent = `Aviso bloqueado: ${timerState.push ? 'sí' : 'no'}`;
+    const b = document.getElementById('btn-timer-bg'); if (b) b.textContent = `Atajos del iPhone: ${timerState.native ? 'sí' : 'no'}`;
+  }
   try { if (navigator.audioSession) navigator.audioSession.type = 'ambient'; } catch (e) {}
 
   /* Temporizador del iPhone: abre el atajo "Descanso" de la app Atajos con los segundos */
@@ -1819,9 +1902,15 @@
         <li>Arriba, poné de nombre exactamente <b>${SHORTCUT_NAME}</b> y guardá.</li>
         <li>Volvé acá y tocá un descanso (90s, 2m…). La primera vez el iPhone pregunta si permitís abrir Atajos: aceptá.</li>
       </ol>
-      <p class="small muted" style="margin-top:14px">Suena como el temporizador normal, con el celular bloqueado y sin cortar tu música. Para volver a la app tocá «◀ Mauro» arriba a la izquierda.</p>
+      <p class="small muted" style="margin-top:14px">Opcional. Si lo activás, los descansos usan el temporizador del iPhone en lugar del reloj de la app (se abre Atajos un segundo). Recomendado: dejarlo apagado y usar el «Aviso bloqueado».</p>
+      <button id="sc-toggle" class="chip ${timerState.native ? 'on' : ''}" style="margin-top:14px">Atajos del iPhone: ${timerState.native ? 'activado' : 'apagado'}</button>
     `);
     document.getElementById('modal-close-x').addEventListener('click', closeModal);
+    document.getElementById('sc-toggle').addEventListener('click', () => {
+      timerState.native = !timerState.native;
+      try { localStorage.setItem('mauro_native_timer', timerState.native ? 'on' : 'off'); } catch (e) {}
+      paintTimerOptions(); openShortcutHelp();
+    });
   }
 
   function buildAlarmWav(seconds) {
@@ -1884,14 +1973,15 @@
     timerState.secondsLeft = 0;
     persistTimer();
     updateTimerUI();
-    if (!timerState.native && !alarmIsPlaying()) playBeep();
-    setTimeout(() => { if (!timerState.running) stopAlarmAudio(); }, 3500);
+    if (!late) playBeep();
+    pushMsg = null;
     try { if (navigator.vibrate) navigator.vibrate([300, 150, 300]); } catch (e) {}
     showToast(late ? 'El descanso terminó mientras no estabas' : 'Descanso terminado');
   }
   function timerTick() {
     if (!timerState.running || !timerState.endAt) return;
     const left = Math.ceil((timerState.endAt - Date.now()) / 1000);
+    if (left <= 2 && !document.hidden && pushMsg) cancelPush(); // con la app abierta suena el pitido, no la notificación
     if (left <= 0) { finishTimer(document.hidden || left < -2); return; }
     timerState.secondsLeft = left;
     updateTimerUI();
@@ -1902,14 +1992,19 @@
       timerTick();
       timerState.running = false;
       timerState.endAt = null;
-      stopAlarmAudio();
+      cancelPush();
     } else {
       if (timerState.secondsLeft <= 0) timerState.secondsLeft = timerState.initialSeconds;
+      if (timerState.native) { // con Atajos manda el temporizador del iPhone; el reloj de la app no corre
+        launchNativeTimer(timerState.secondsLeft);
+        persistTimer(); updateTimerUI();
+        return;
+      }
+      unlockAudio();
       timerState.endAt = Date.now() + timerState.secondsLeft * 1000;
       timerState.running = true;
       timerState.intervalId = setInterval(timerTick, 500);
-      startAlarmAudio(timerState.secondsLeft);
-      launchNativeTimer(timerState.secondsLeft);
+      schedulePush(timerState.secondsLeft);
     }
     persistTimer();
     updateTimerUI();
@@ -1918,7 +2013,7 @@
     clearInterval(timerState.intervalId);
     timerState.running = false;
     timerState.endAt = null;
-    stopAlarmAudio();
+    cancelPush();
     timerState.initialSeconds = sec;
     timerState.secondsLeft = sec;
     document.getElementById('rest-timer-drawer').classList.remove('hidden');
@@ -2008,6 +2103,28 @@
   setInterval(checkNewDay, 60000);
 
   /* =========================================================================
+     CIRCUITO DE ALANH.11 — cada ejercicio con sus propios kg y reps
+     ========================================================================= */
+  const ALANH_CIRCUIT = [
+    { k: 'giro_disco', n: 'Giro con disco' },
+    { k: 'rot_toracica', n: 'Rotación torácica con peso' },
+    { k: 'empuje_pecho_gluteos', n: 'Empuje de pecho y glúteos' },
+    { k: 'rot_kettlebell', n: 'Rotación con kettlebell' },
+    { k: 'estocada_gancho', n: 'Estocada + gancho al hígado' }
+  ];
+  function circuitFor(name) {
+    if (!/alanh/i.test(String(name))) return null;
+    const list = ALANH_CIRCUIT.slice();
+    if (/slam/i.test(String(name))) list.push({ k: 'slam', n: 'Slam con balón medicinal' });
+    return list;
+  }
+  function circuitMeta(ex, circ, entry) {
+    const filled = entry && entry.sub ? circ.filter(c => entry.sub[c.k] && (entry.sub[c.k].kg !== '' || entry.sub[c.k].reps !== '')).length : 0;
+    const rounds = entry && entry.setsDone ? entry.setsDone : ex.sets;
+    return `${rounds} rounds · ${circ.length} ejercicios${filled ? ` · ${filled}/${circ.length} anotados` : ''}`;
+  }
+
+  /* =========================================================================
      6. ENTRENAMIENTO
      ========================================================================= */
   function renderEntrenamiento() {
@@ -2036,14 +2153,56 @@
       const curSets = curLog && curLog.setsDone ? curLog.setsDone : ex.sets;
       const curRir = curLog && curLog.rir !== undefined && curLog.rir !== null && curLog.rir !== '' ? curLog.rir : '';
       const curMode = curLog ? curLog.mode : 'up';
-      const isSaved = Boolean(curLog && (curLog.weight !== '' || curLog.reps !== ''));
-      const metaParts = [repLabel(ex)];
+      const circ = circuitFor(name);
+      const isSaved = Boolean(curLog && (curLog.weight !== '' || curLog.reps !== '' || (curLog.sub && Object.keys(curLog.sub).length)));
+      let metaParts = [repLabel(ex)];
       if (ex.superset) metaParts.push(`superserie ${ex.superset}`);
       if (isSaved) metaParts.push(`${curWeight || 0} kg × ${curReps || '–'}`);
       else if (prevLog) metaParts.push(`antes ${prevLog.weight || 0} kg`);
+      if (circ) metaParts = [circuitMeta(ex, circ, curLog)];
 
       let body = '';
-      if (isOpen) {
+      if (isOpen && circ) {
+        const attrs = `data-ex-id="${ex.id}" data-ex-name="${escapeHtml(name)}"`;
+        const v = (o, f) => (o && o[f] !== undefined && o[f] !== null ? o[f] : '');
+        body = `
+          <div class="body">
+            ${ex.note ? `<p class="small muted">${escapeHtml(ex.note)}</p>` : ''}
+            <ul class="circ">${circ.map((c, i) => {
+              const cur = curLog && curLog.sub ? curLog.sub[c.k] : null;
+              const pv = prevLog && prevLog.sub ? prevLog.sub[c.k] : null;
+              return `<li>
+                <span class="circ-name">${i + 1}. ${escapeHtml(c.n)}</span>
+                <div class="grid2">
+                  <label class="field"><span>kg</span><input type="number" inputmode="decimal" step="0.5" min="0" class="circ-input input" ${attrs} data-sub="${c.k}" data-f="kg" value="${v(cur, 'kg')}" placeholder="${v(pv, 'kg') === '' ? '–' : v(pv, 'kg')}" /></label>
+                  <label class="field"><span>Reps</span><input type="number" inputmode="numeric" step="1" min="0" class="circ-input input" ${attrs} data-sub="${c.k}" data-f="reps" value="${v(cur, 'reps')}" placeholder="${v(pv, 'reps') === '' ? '–' : v(pv, 'reps')}" /></label>
+                </div>
+              </li>`;
+            }).join('')}</ul>
+            <div class="grid2">
+              <label class="field"><span>Rounds</span>
+                <input type="number" inputmode="numeric" step="1" min="1" max="12" class="ex-input input" ${attrs} data-field="setsDone" value="${curSets}" /></label>
+              <label class="field"><span>RIR</span>
+                <select class="ex-input input" ${attrs} data-field="rir">
+                  <option value="">–</option>
+                  ${[0,1,2,3,4,5].map(v2 => `<option value="${v2}" ${String(curRir) === String(v2) ? 'selected' : ''}>${v2 === 5 ? '5+' : v2}</option>`).join('')}
+                </select></label>
+            </div>
+            <p class="small muted">${prevLog && prevLog.sub ? 'En gris, lo que anotaste la vez anterior. «Guardar circuito» lo repite si no cambiás nada.' : 'Anotá kg y reps de cada ejercicio.'}</p>
+            <button class="btn-save-circuit chip solid" style="justify-self:start" ${attrs}>Guardar circuito</button>
+            <div class="actions">
+              <div class="rest">
+                <button class="btn-quick-rest chip" data-sec="90">90s</button>
+                <button class="btn-quick-rest chip" data-sec="120">2m</button>
+                <button class="btn-quick-rest chip" data-sec="180">3m</button>
+              </div>
+            </div>
+            <div class="actions">
+              <button class="btn-swap-ex link" data-ex-id="${ex.id}">Cambiar ejercicio</button>
+              <button class="btn-history-ex link" data-ex-name="${escapeHtml(name)}">Historial</button>
+            </div>
+          </div>`;
+      } else if (isOpen) {
         const advice = computeProgressionAdvice(ex, prevLog, curLog, week);
         const attrs = `data-ex-id="${ex.id}" data-ex-name="${escapeHtml(name)}"`;
         body = `
@@ -2226,6 +2385,46 @@
       return entry;
     }
 
+    function refreshCircuitRow(exId, exName, entry) {
+      const li = document.querySelector(`[data-ex-li="${exId}"]`);
+      const ex = day.exercises.find(e => e.id === exId);
+      const circ = circuitFor(exName);
+      if (!li || !ex || !circ) return;
+      li.classList.toggle('done', Boolean(entry.sub && Object.keys(entry.sub).length));
+      const meta = li.querySelector('.row-meta');
+      if (meta) meta.textContent = circuitMeta(ex, circ, entry);
+    }
+    document.querySelectorAll('.circ-input').forEach(inp => {
+      inp.addEventListener('change', () => {
+        const key = normalizeExKey(inp.dataset.exName);
+        const existing = (state.workoutLogs[key] || []).find(l => l.block === block.id && l.week === week);
+        const sub = Object.assign({}, existing && existing.sub ? existing.sub : {});
+        const item = Object.assign({ kg: '', reps: '' }, sub[inp.dataset.sub] || {});
+        item[inp.dataset.f] = inp.value === '' ? '' : Number(inp.value);
+        if (item.kg === '' && item.reps === '') delete sub[inp.dataset.sub]; else sub[inp.dataset.sub] = item;
+        const entry = upsertExerciseLog(inp.dataset.exName, { sub });
+        refreshCircuitRow(inp.dataset.exId, inp.dataset.exName, entry);
+      });
+    });
+    document.querySelectorAll('.btn-save-circuit').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const sub = {};
+        const li = document.querySelector(`[data-ex-li="${btn.dataset.exId}"]`);
+        (li ? li.querySelectorAll('.circ-input') : []).forEach(inp => {
+          const raw = inp.value !== '' ? inp.value : (inp.placeholder !== '–' ? inp.placeholder : '');
+          const it = sub[inp.dataset.sub] || { kg: '', reps: '' };
+          it[inp.dataset.f] = raw === '' ? '' : Number(raw);
+          sub[inp.dataset.sub] = it;
+        });
+        Object.keys(sub).forEach(k => { if (sub[k].kg === '' && sub[k].reps === '') delete sub[k]; });
+        const roundsInp = li ? li.querySelector('.ex-input[data-field="setsDone"]') : null;
+        upsertExerciseLog(btn.dataset.exName, { sub, setsDone: roundsInp && roundsInp.value ? Number(roundsInp.value) : '' });
+        openExId = null;
+        renderEntrenamiento();
+        showToast(Object.keys(sub).length ? 'Circuito guardado' : 'Anotá al menos un ejercicio');
+      });
+    });
+
     // Guardado sin redibujar (para no perder el foco al pasar de un campo a otro)
     document.querySelectorAll('.ex-input').forEach(inp => {
       inp.addEventListener('change', () => {
@@ -2244,6 +2443,7 @@
             meta.textContent = parts.join(' · ');
           }
           li.querySelectorAll('.btn-prog-mode').forEach(b => b.classList.toggle('on', b.dataset.mode === entry.mode));
+          if (circuitFor(inp.dataset.exName)) refreshCircuitRow(inp.dataset.exId, inp.dataset.exName, entry);
         }
       });
     });
@@ -2294,7 +2494,8 @@
             ? '<p class="small muted">Todavía no hay registros.</p>'
             : `<ul class="hist">${logs.map(l => `<li>
                 <span><span class="muted">B${l.block} · S${l.week}</span></span>
-                <span>${l.weight || 0} kg × ${l.reps || '–'} <span class="muted">· ${l.setsDone || '–'} s · RIR ${l.rir === undefined || l.rir === null || l.rir === '' ? '–' : (l.rir >= 5 ? '5+' : l.rir)}</span></span>
+                ${l.sub && circuitFor(exName) ? `<span style="text-align:right">${circuitFor(exName).filter(c => l.sub[c.k]).map(c => `${escapeHtml(c.n)}: ${l.sub[c.k].kg === '' ? '–' : l.sub[c.k].kg} kg × ${l.sub[c.k].reps === '' ? '–' : l.sub[c.k].reps}`).join('<br>')}<br><span class="muted">${l.setsDone || '–'} rounds</span></span>`
+                : `<span>${l.weight || 0} kg × ${l.reps || '–'} <span class="muted">· ${l.setsDone || '–'} s · RIR ${l.rir === undefined || l.rir === null || l.rir === '' ? '–' : (l.rir >= 5 ? '5+' : l.rir)}</span></span>`}
               </li>`).join('')}</ul>`}
         `);
         document.getElementById('modal-close-x').addEventListener('click', closeModal);
@@ -3272,12 +3473,12 @@
       document.getElementById('rest-timer-drawer').classList.add('hidden');
     });
     document.getElementById('btn-timer-start').addEventListener('click', startStopTimer);
-    document.getElementById('btn-timer-plus').addEventListener('click', () => { timerState.secondsLeft += 15; if (timerState.running && timerState.endAt) { timerState.endAt += 15000; startAlarmAudio(Math.ceil((timerState.endAt - Date.now()) / 1000)); } persistTimer(); updateTimerUI(); });
+    document.getElementById('btn-timer-plus').addEventListener('click', () => { timerState.secondsLeft += 15; if (timerState.running && timerState.endAt) { timerState.endAt += 15000; schedulePush(Math.ceil((timerState.endAt - Date.now()) / 1000)); } persistTimer(); updateTimerUI(); });
     document.getElementById('btn-timer-reset').addEventListener('click', () => {
       clearInterval(timerState.intervalId);
       timerState.running = false;
       timerState.endAt = null;
-      stopAlarmAudio();
+      cancelPush();
       timerState.secondsLeft = timerState.initialSeconds;
       persistTimer();
       updateTimerUI();
@@ -3285,19 +3486,13 @@
     document.getElementById('btn-timer-mute').addEventListener('click', (e) => {
       timerState.muted = !timerState.muted;
       e.currentTarget.textContent = timerState.muted ? 'Sin sonido' : 'Sonido';
-      if (timerState.muted) stopAlarmAudio();
-      else if (timerState.running && timerState.endAt) startAlarmAudio(Math.ceil((timerState.endAt - Date.now()) / 1000));
+      if (timerState.muted) cancelPush();
+      else if (timerState.running && timerState.endAt) schedulePush(Math.ceil((timerState.endAt - Date.now()) / 1000));
     });
     document.querySelectorAll('.timer-preset').forEach(btn => btn.addEventListener('click', () => setTimerPreset(Number(btn.dataset.preset), true)));
-    const bgBtn = document.getElementById('btn-timer-bg');
-    const paintBg = () => { bgBtn.textContent = `Temporizador del iPhone: ${timerState.native ? 'sí' : 'no'}`; };
-    paintBg();
-    bgBtn.addEventListener('click', () => {
-      timerState.native = !timerState.native;
-      try { localStorage.setItem('mauro_native_timer', timerState.native ? 'on' : 'off'); } catch (e) {}
-      paintBg();
-    });
-    document.getElementById('btn-timer-help').addEventListener('click', openShortcutHelp);
+    paintTimerOptions();
+    document.getElementById('btn-timer-push').addEventListener('click', openPushHelp);
+    document.getElementById('btn-timer-bg').addEventListener('click', openShortcutHelp);
     document.getElementById('modal-overlay').addEventListener('click', (e) => { if (e.target.id === 'modal-overlay') closeModal(); });
 
     window.addEventListener('online', () => {
