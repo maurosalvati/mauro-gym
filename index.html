@@ -1596,6 +1596,7 @@
      EJERCICIOS CON DOS OPCIONES ("A o B"): se elige cuál se hace
      ========================================================================= */
   const VARIANT_OVERRIDES = {
+    'Curl femoral sentado/acostado (DROPSET)': ['Curl femoral sentado (DROPSET)', 'Curl femoral acostado (DROPSET)'],
     'Pantorrillas sentado en máquina o unilateral en déficit': ['Pantorrillas sentado en máquina', 'Pantorrillas unilateral en déficit'],
     'Pantorrillas sentado o unilateral en déficit': ['Pantorrillas sentado', 'Pantorrillas unilateral en déficit'],
     'Peso muerto convencional o rumano con barra pesada': ['Peso muerto convencional', 'Peso muerto rumano con barra pesada'],
@@ -2188,16 +2189,47 @@
     { k: 'rot_kettlebell', n: 'Rotación con kettlebell' },
     { k: 'estocada_gancho', n: 'Estocada + gancho al hígado' }
   ];
+  function slugK(t) { return String(t).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, ''); }
+  // "Body saw 12" -> { n: 'Body saw', hint: '12' } ; "Power clean (4x2)" -> { n: 'Power clean', hint: '4x2' }
+  function circItem(txt, bodyweight) {
+    let t = String(txt).trim(), hint = '';
+    const par = t.match(/^(.*?)\s*\(([^)]*)\)\s*$/);
+    if (par && /\d/.test(par[2])) { t = par[1]; hint = par[2]; }
+    const m = t.match(/^(.*?)\s+(\d+(?:x\d+)?(?:\/lado)?)$/i);
+    if (m) { t = m[1]; hint = m[2]; }
+    t = t.charAt(0).toUpperCase() + t.slice(1);
+    return { k: slugK(t), n: t.replace(/\//g, ' / '), hint, bw: Boolean(bodyweight) };
+  }
+  const CIRCUIT_OVERRIDES = [
+    [/gymnastics core \+ ab wheel/i, () => ['Pikes', 'Body saw', 'Scorpion', 'Dragonfly'].map(x => circItem(x, true)).concat([circItem('Ab wheel', true)])],
+    [/prensa inclinada pies altos \+ pies bajos/i, () => [circItem('Prensa pies altos'), circItem('Prensa pies bajos')]]
+  ];
+  // Ejercicios que en realidad son varios: cada uno con sus propios kg y reps
   function circuitFor(name) {
-    if (!/alanh/i.test(String(name))) return null;
-    const list = ALANH_CIRCUIT.slice();
-    if (/slam/i.test(String(name))) list.push({ k: 'slam', n: 'Slam con balón medicinal' });
-    return list;
+    const n = String(name || '');
+    if (/alanh/i.test(n)) {
+      const list = ALANH_CIRCUIT.slice();
+      if (/slam/i.test(n)) list.push({ k: 'slam', n: 'Slam con balón medicinal' });
+      return list;
+    }
+    const ov = CIRCUIT_OVERRIDES.find(([re]) => re.test(n));
+    if (ov) return ov[1]();
+    const bw = /gymnastics core/i.test(n);
+    const inner = n.match(/\(([^)]*,[^)]*)\)\s*$/);
+    if (inner) return inner[1].split(/\s*,\s*/).filter(Boolean).map(x => circItem(x, bw));
+    if (/\s\+\s/.test(n)) return n.split(/\s+\+\s+/).map(x => circItem(x.replace(/\s*\((?![^)]*\d)[^)]*\)\s*$/, ''), bw));
+    return null;
+  }
+  // Nombre corto para la lista: "Gymnastics Core (Pikes 10, …)" -> "Gymnastics Core"
+  function displayName(name) {
+    const n = String(name || '');
+    const inner = n.match(/^(.*?)\s*\(([^)]*,[^)]*)\)\s*$/);
+    return inner ? inner[1] : n;
   }
   function circuitMeta(ex, circ, entry) {
     const filled = entry && entry.sub ? circ.filter(c => entry.sub[c.k] && (entry.sub[c.k].kg !== '' || entry.sub[c.k].reps !== '')).length : 0;
     const rounds = entry && entry.setsDone ? entry.setsDone : ex.sets;
-    return `${rounds} rounds · ${circ.length} ejercicios${filled ? ` · ${filled}/${circ.length} anotados` : ''}`;
+    return `${rounds} ${circ.length > 2 ? 'rounds' : 'series'} · ${circ.length} ejercicios${filled ? ` · ${filled}/${circ.length} anotados` : ''}`;
   }
 
   /* =========================================================================
@@ -2254,14 +2286,14 @@
               const pv = prevLog && prevLog.sub ? prevLog.sub[c.k] : null;
               return `<li>
                 <span class="circ-name">${i + 1}. ${escapeHtml(c.n)}</span>
-                <div class="grid2">
-                  <label class="field"><span>kg</span><input type="number" inputmode="decimal" step="0.5" min="0" class="circ-input input" ${attrs} data-sub="${c.k}" data-f="kg" value="${v(cur, 'kg')}" placeholder="${v(pv, 'kg') === '' ? '–' : v(pv, 'kg')}" /></label>
-                  <label class="field"><span>Reps</span><input type="number" inputmode="numeric" step="1" min="0" class="circ-input input" ${attrs} data-sub="${c.k}" data-f="reps" value="${v(cur, 'reps')}" placeholder="${v(pv, 'reps') === '' ? '–' : v(pv, 'reps')}" /></label>
+                <div class="${c.bw ? '' : 'grid2'}">
+                  ${c.bw ? '' : `<label class="field"><span>kg</span><input type="number" inputmode="decimal" step="0.5" min="0" class="circ-input input" ${attrs} data-sub="${c.k}" data-f="kg" value="${v(cur, 'kg')}" placeholder="${v(pv, 'kg') === '' ? '–' : v(pv, 'kg')}" /></label>`}
+                  <label class="field"><span>Reps${c.hint ? ` · objetivo ${escapeHtml(c.hint)}` : ''}</span><input type="number" inputmode="numeric" step="1" min="0" class="circ-input input" ${attrs} data-sub="${c.k}" data-f="reps" value="${v(cur, 'reps')}" placeholder="${v(pv, 'reps') !== '' ? v(pv, 'reps') : (c.hint ? (parseInt((String(c.hint).match(/x(\d+)/i) || [])[1] || c.hint, 10) || '–') : '–')}" /></label>
                 </div>
               </li>`;
             }).join('')}</ul>
             <div class="grid2">
-              <label class="field"><span>Rounds</span>
+              <label class="field"><span>${circ.length > 2 ? 'Rounds' : 'Series'}</span>
                 <input type="number" inputmode="numeric" step="1" min="1" max="12" class="ex-input input" ${attrs} data-field="setsDone" value="${curSets}" /></label>
               <label class="field"><span>RIR</span>
                 <select class="ex-input input" ${attrs} data-field="rir">
@@ -2269,7 +2301,7 @@
                   ${[0,1,2,3,4,5].map(v2 => `<option value="${v2}" ${String(curRir) === String(v2) ? 'selected' : ''}>${v2 === 5 ? '5+' : v2}</option>`).join('')}
                 </select></label>
             </div>
-            <p class="small muted">${prevLog && prevLog.sub ? 'En gris, lo que anotaste la vez anterior. «Guardar circuito» lo repite si no cambiás nada.' : 'Anotá kg y reps de cada ejercicio.'}</p>
+            <p class="small muted">${prevLog && prevLog.sub ? 'En gris, lo de la vez anterior. «Guardar circuito» lo repite si no cambiás nada.' : 'En gris, el objetivo. Si hiciste eso, tocá «Guardar circuito»; si no, escribí lo que hiciste.'}</p>
             <button class="btn-save-circuit chip solid" style="justify-self:start" ${attrs}>Guardar circuito</button>
             <div class="actions">
               <div class="rest">
@@ -2327,7 +2359,7 @@
           <button class="row-btn" data-toggle-ex="${ex.id}">
             <span class="code">${ex.code}</span>
             <span class="row-main">
-              <span class="row-title">${escapeHtml(name)}</span>
+              <span class="row-title">${escapeHtml(circ ? displayName(name) : name)}</span>
               <span class="row-meta">${metaParts.join(' · ')}</span>
             </span>
             <span class="state"></span>
